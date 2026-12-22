@@ -34,6 +34,7 @@ class HandlerService : NotificationListenerService() {
     @Volatile private var dirty = false
     private val wake = java.lang.Object()
     private var seq = 0L
+    @Volatile private var generation = 0
 
     private var offsetMs = 0L
     private var offsetMeasuredAt = 0L
@@ -44,11 +45,16 @@ class HandlerService : NotificationListenerService() {
         prefs = Prefs(this)
         sessions = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
         val me = ComponentName(this, HandlerService::class.java)
+        // Android can bind this service again without unbinding it first: start clean every time.
+        generation++
+        val gen = generation
+        runCatching { sessions.removeOnActiveSessionsChangedListener(listener) }
         runCatching { sessions.addOnActiveSessionsChangedListener(listener, me, main) }
         runCatching { attach(sessions.getActiveSessions(me)) }
         running = true
-        Thread({ pushLoop() }, "handler-push").apply { isDaemon = true; start() }
-        Thread({ commandLoop() }, "handler-commands").apply { isDaemon = true; start() }
+        Thread({ pushLoop(gen) }, "handler-push").apply { isDaemon = true; start() }
+        Thread({ commandLoop(gen) }, "handler-commands").apply { isDaemon = true; start() }
+        poke()
     }
 
     override fun onListenerDisconnected() {
@@ -100,25 +106,41 @@ class HandlerService : NotificationListenerService() {
 
     // ---- telling the computer ----------------------------------------------------------------------
 
-    private fun pushLoop() {
+    private fun pushLoop(gen: Int) {
         var lastSent = 0L
-        while (running) {
+        while (running && gen == generation) {
+            try {
+                lastSent = pushOnce(lastSent)
+            } catch (e: Exception) {
+                // One bad read must never end this loop for good: note it, wait, and try again.
+                status = "Error: ${e.javaClass.simpleName} ${e.message.orEmpty().take(60)}"
+                dirty = true
+                Thread.sleep(3_000)
+            }
+        }
+    }
+
+    private fun pushOnce(lastSentBefore: Long): Long {
+        var lastSent = lastSentBefore
+        run {
             synchronized(wake) {
                 val due = lastSent + HEARTBEAT_MS - SystemClock.elapsedRealtime()
                 if (!dirty && (!playing || due > 0)) wake.wait(if (playing) maxOf(due, 1000) else 60_000)
             }
-            if (!running) break
-            if (!prefs.paired) { dirty = false; continue }
+            if (!running) return lastSent
+            if (!prefs.paired) { dirty = false; status = "Not paired"; Thread.sleep(5_000); return lastSent }
             // Coalesce a burst of changes (a skip fires several callbacks) into one push.
             if (dirty) Thread.sleep(250)
             dirty = false
-            val body = snapshot() ?: continue
-            if (send(body)) {
-                lastSent = SystemClock.elapsedRealtime()
-            } else {
-                Thread.sleep(retryDelay())
-            }
+            val body = snapshot() ?: return lastSent
+            val ok = send(body)
+            val shown = runCatching { JSONObject(body) }.getOrNull()
+            status = (if (ok) "Sent" else "FAILED to send") + ": " + shown?.optString("title").orEmpty().ifBlank { "(nothing playing)" } +
+                if (shown?.optBoolean("playing") == true) " [playing]" else " [not playing]"
+            lastStatusAt = SystemClock.elapsedRealtime()
+            if (ok) lastSent = SystemClock.elapsedRealtime() else Thread.sleep(retryDelay())
         }
+        return lastSent
     }
 
     private var failures = 0
@@ -186,22 +208,30 @@ class HandlerService : NotificationListenerService() {
 
     // ---- being told things by the computer ----------------------------------------------------------
 
-    private fun commandLoop() {
-        while (running) {
-            if (!prefs.paired || !playing) {
-                synchronized(wake) { wake.wait(60_000) }
-                continue
-            }
-            val reply = Net.call(prefs.host, prefs.port, "GET", "commands", token = prefs.token, timeoutMs = 30_000)
-            if (reply == null || reply.code !in 200..299) { Thread.sleep(5_000); continue }
-            val list = runCatching { JSONObject(reply.body).getJSONArray("commands") }.getOrDefault(JSONArray())
-            for (i in 0 until list.length()) {
-                if (list.optString(i) == "pause") main.post { chosen?.transportControls?.pause() }
+    private fun commandLoop(gen: Int) {
+        while (running && gen == generation) {
+            try {
+                if (!prefs.paired || !playing) {
+                    synchronized(wake) { wake.wait(60_000) }
+                    continue
+                }
+                val reply = Net.call(prefs.host, prefs.port, "GET", "commands", token = prefs.token, timeoutMs = 30_000)
+                if (reply == null || reply.code !in 200..299) { Thread.sleep(5_000); continue }
+                val list = runCatching { JSONObject(reply.body).getJSONArray("commands") }.getOrDefault(JSONArray())
+                for (i in 0 until list.length()) {
+                    if (list.optString(i) == "pause") main.post { chosen?.transportControls?.pause() }
+                }
+            } catch (e: Exception) {
+                Thread.sleep(5_000)
             }
         }
     }
 
     companion object {
         private const val HEARTBEAT_MS = 45_000L
+
+        /** What the last push did, shown on the app's screen so a stuck sender is visible at a glance. */
+        @Volatile var status: String = "Service not started yet (is notification access on?)"
+        @Volatile var lastStatusAt: Long = 0L
     }
 }

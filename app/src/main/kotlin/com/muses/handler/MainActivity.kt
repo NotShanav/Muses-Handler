@@ -68,16 +68,27 @@ class MainActivity : Activity() {
         setContentView(android.widget.ScrollView(this).apply { addView(column) })
     }
 
+    private val ticker = object : Runnable {
+        override fun run() { refresh(); main.postDelayed(this, 2000) }
+    }
+
     override fun onResume() {
         super.onResume()
-        refresh()
+        ticker.run()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        main.removeCallbacks(ticker)
     }
 
     private fun refresh() {
         val listening = packageNameListed()
         val pairing = if (prefs.paired) "Paired with ${prefs.computerName.ifBlank { prefs.host }}." else "Not paired yet."
         val access = if (listening) "Notification access is on." else "Notification access is OFF: turn it on below."
-        status.text = "$pairing\n$access"
+        val last = if (HandlerService.lastStatusAt == 0L) HandlerService.status else
+            "${HandlerService.status} (${(android.os.SystemClock.elapsedRealtime() - HandlerService.lastStatusAt) / 1000}s ago)"
+        status.text = "$pairing\n$access\n$last"
     }
 
     private fun packageNameListed(): Boolean {

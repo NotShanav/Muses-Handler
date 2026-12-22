@@ -1,7 +1,6 @@
 package com.muses.handler
 
 import android.app.Activity
-import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -58,9 +57,21 @@ class MainActivity : Activity() {
         column.addView(button("Pair") { pair() })
         column.addView(button("Forget this computer") { prefs.forget(); refresh() })
 
+        val musicOnly = android.widget.Switch(this).apply {
+            text = "Share only music apps (recommended)"
+            isChecked = prefs.musicOnly
+            setOnCheckedChangeListener { _, checked -> prefs.musicOnly = checked; HandlerService.settingsChanged() }
+        }
+        column.addView(musicOnly)
+        column.addView(text("Only the song title, artist, length and position are sent, only to your paired computer, only over your local network, and always encrypted. Notifications are never read."))
+
         column.addView(text("2. Let it see what is playing (Notification access):"))
         column.addView(button("Open notification access") {
             startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
+        })
+        column.addView(button("Restart service") {
+            status.text = "Restarting the service..."
+            thread { Rebind.ensureRunning(this, force = true); main.post { refresh() } }
         })
         column.addView(text("3. Stop the phone from putting it to sleep:"))
         column.addView(button("Battery: allow always") { batteryExemption() })
@@ -74,6 +85,9 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        WatchdogJob.schedule(this)
+        // Opening the app is a chance to heal a service Android stopped.
+        thread { Rebind.ensureRunning(this) }
         ticker.run()
     }
 
@@ -83,17 +97,16 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
-        val listening = packageNameListed()
+        val listening = Rebind.accessGranted(this)
         val pairing = if (prefs.paired) "Paired with ${prefs.computerName.ifBlank { prefs.host }}." else "Not paired yet."
-        val access = if (listening) "Notification access is on." else "Notification access is OFF: turn it on below."
+        val access = when {
+            !listening -> "Notification access is OFF: turn it on below."
+            HandlerService.connected -> "Notification access is on and the service is running."
+            else -> "Notification access is on but the service is NOT running. Restarting it now; if this stays, tap Restart service."
+        }
         val last = if (HandlerService.lastStatusAt == 0L) HandlerService.status else
             "${HandlerService.status} (${(android.os.SystemClock.elapsedRealtime() - HandlerService.lastStatusAt) / 1000}s ago)"
         status.text = "$pairing\n$access\n$last"
-    }
-
-    private fun packageNameListed(): Boolean {
-        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners").orEmpty()
-        return enabled.contains(ComponentName(this, HandlerService::class.java).flattenToString())
     }
 
     private fun batteryExemption() {
@@ -117,23 +130,50 @@ class MainActivity : Activity() {
                 if (found == null) { say("Could not find the computer. Same Wi-Fi? Or type its address above."); return@thread }
                 host = found.first; port = found.second
             }
-            val body = JSONObject()
-                .put("code", typedCode)
-                .put("deviceId", prefs.deviceId)
-                .put("deviceName", Build.MODEL ?: "Phone")
-                .toString()
-            val reply = Net.call(host, port, "POST", "pair", body)
+            if (!Net.isPrivateHost(host)) { say("That is not a local network address (like 192.168.x.x). Nothing was sent."); return@thread }
+
+            // 1. The computer's one-time public key.
+            val keyReply = Net.call(host, port, "GET", "pairkey")
+            if (keyReply == null || keyReply.code != 200) { say("Could not reach $host:$port."); return@thread }
+            val computerPub = runCatching { HandoffCrypto.decode(JSONObject(keyReply.body).getString("pub")) }.getOrNull()
+            if (computerPub == null) { say("Unexpected answer from the computer."); return@thread }
+
+            // 2. Agree on a secret nobody listening can know, and prove we know the code without sending it.
+            val result = runCatching {
+                val mine = HandoffCrypto.newKeyPair()
+                val myPub = mine.public.encoded
+                val z = HandoffCrypto.agree(mine.private, HandoffCrypto.decodePublic(computerPub))
+                val pairKey = HandoffCrypto.pairKey(z, typedCode)
+                val body = JSONObject()
+                    .put("deviceId", prefs.deviceId)
+                    .put("deviceName", (Build.MODEL ?: "Phone").take(60))
+                    .put("pub", HandoffCrypto.encode(myPub))
+                    .put("tag", HandoffCrypto.encode(HandoffCrypto.pairTag(pairKey, "phone", myPub, computerPub)))
+                    .toString()
+                val reply = Net.call(host, port, "POST", "pair", body)
+                Triple(reply, Triple(z, pairKey, myPub), Unit)
+            }.getOrNull()
+            if (result == null) { say("Pairing failed on this phone."); return@thread }
+            val reply = result.first
+            val (z, pairKey, myPub) = result.second
             when {
                 reply == null -> say("Could not reach $host:$port.")
                 reply.code == 403 -> say("Wrong code.")
+                reply.code == 410 -> say("That code has expired. Use the new one on the computer.")
                 reply.code == 429 -> say("Too many tries. Wait a minute.")
                 reply.code !in 200..299 -> say("The computer said no (${reply.code}).")
                 else -> {
                     val json = runCatching { JSONObject(reply.body) }.getOrNull()
-                    val token = json?.optString("token").orEmpty()
-                    if (token.isEmpty()) { say("Unexpected answer from the computer."); return@thread }
-                    prefs.host = host; prefs.port = port; prefs.token = token
-                    prefs.computerName = json?.optString("name").orEmpty()
+                    val theirTag = json?.optString("tag")?.let { HandoffCrypto.decode(it) }
+                    val expected = HandoffCrypto.pairTag(pairKey, "desktop", myPub, computerPub)
+                    // The computer must prove it knew the code too, or this is not the computer.
+                    if (theirTag == null || !HandoffCrypto.equal(theirTag, expected)) {
+                        say("The computer could not prove itself. Not paired.")
+                        return@thread
+                    }
+                    prefs.secretB64 = HandoffCrypto.encode(HandoffCrypto.deviceSecret(z, myPub, computerPub))
+                    prefs.host = host; prefs.port = port
+                    prefs.computerName = json.optString("name").take(60)
                     main.post { code.setText(""); refresh() }
                 }
             }

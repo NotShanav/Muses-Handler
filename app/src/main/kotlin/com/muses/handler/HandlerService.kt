@@ -5,8 +5,6 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -49,6 +47,7 @@ class HandlerService : NotificationListenerService() {
     private var offsetMeasuredAt = 0L
     private var lastDiscoverAt = 0L
     private var lastResyncAt = 0L
+    private var lastSweepAt = 0L
 
     private val listener = MediaSessionManager.OnActiveSessionsChangedListener { list -> main.post { attach(list.orEmpty()) } }
 
@@ -58,6 +57,7 @@ class HandlerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         connected = true
+        Net.init(this)
         prefs = Prefs(this)
         WatchdogJob.schedule(this)
         sessions = getSystemService(MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -193,11 +193,7 @@ class HandlerService : NotificationListenerService() {
     private class Outcome(val sent: Boolean, val message: String, val slow: Boolean = false)
 
     /** Nothing is attempted unless the phone is on Wi-Fi: never over mobile data, and not while away from home. */
-    private fun onWifi(): Boolean {
-        val manager = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val caps = manager.getNetworkCapabilities(manager.activeNetwork ?: return false) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-    }
+    private fun onWifi(): Boolean = Net.wifi() != null
 
     private fun send(body: JSONObject): Outcome {
         val secret = prefs.secret ?: return Outcome(false, "Not paired", slow = true)
@@ -217,15 +213,24 @@ class HandlerService : NotificationListenerService() {
 
     /**
      * The computer may have a new address, or may be off. Anyone on the network can answer a search,
-     * so an answer is used only after it proves it knows the secret; otherwise it is ignored.
+     * so an answer is used only after it proves it knows the secret; otherwise it is ignored. The
+     * slower sweep of the whole subnet runs at most every ten minutes, to spare the battery.
      */
     private fun rediscover(secret: ByteArray) {
         val now = SystemClock.elapsedRealtime()
         if (lastDiscoverAt != 0L && now - lastDiscoverAt < 20_000L) return
         lastDiscoverAt = now
-        val (host, port, _) = Net.discover() ?: return
-        val proof = Net.secureCall(host, port, prefs.deviceId, secret, "time", timeoutMs = 2000)
-        if (proof.ok) { prefs.host = host; prefs.port = port; offsetMeasuredAt = 0L }
+        val sweep = lastSweepAt == 0L || now - lastSweepAt > 10 * 60_000L
+        if (sweep) lastSweepAt = now
+        val report = Finder.find(this, prefs, sweep = sweep)
+        for (candidate in report.found) {
+            if (candidate.version != 2) continue
+            val proof = Net.secureCall(candidate.host, candidate.port, prefs.deviceId, secret, "time", timeoutMs = 2000)
+            if (proof.ok) {
+                prefs.host = candidate.host; prefs.port = candidate.port; offsetMeasuredAt = 0L
+                return
+            }
+        }
     }
 
     /** What is playing now, as the few plain fields the computer needs. Nothing else leaves the phone. */
@@ -300,6 +305,11 @@ class HandlerService : NotificationListenerService() {
 
         /** True only while Android really has this service bound; the setting alone does not say. */
         @Volatile var connected: Boolean = false
+
+        /** "Send now" on the screen: push what is playing right away instead of waiting for a change. */
+        fun pushNow() {
+            current?.let { it.dirty = true; it.poke() }
+        }
 
         /** The screen changed a setting (music apps only): listen to the right sessions from now on. */
         fun settingsChanged() {

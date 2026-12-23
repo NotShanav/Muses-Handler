@@ -15,6 +15,12 @@ Protocol version 2. Phone and computer must both be updated together; version 1 
 | The phone leaking other things | Only title, artist, length, playing, position, speed leave the phone. Notifications are not read. Only music apps are listened to by default. Only works on Wi-Fi. |
 | Logs | The computer logs only "update #n playing/not playing", never a title. The phone has no logging. |
 
+## Finding the laptop
+The phone searches by broadcast and, if needed, by a quick scan of its own subnet for the Muses port. Both
+send only a plain "are you Muses?" and no secret, and an answer is never trusted until it proves it knows the
+pairing secret. The Windows Firewall button adds two inbound rules for only the handoff ports (TCP 47631-47638,
+UDP 47632) and only when you press it.
+
 ## What is not protected (be aware)
 - **Pairing happens at home.** A person who can actively intercept your Wi-Fi at the exact second you pair
   (not just listen) could get in the middle. Pair on a network you trust, once.

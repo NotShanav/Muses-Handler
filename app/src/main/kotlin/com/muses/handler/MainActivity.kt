@@ -119,6 +119,8 @@ class MainActivity : Activity() {
         })
 
         // permissions
+        root.addView(button("Remote and continue on laptop") { startActivity(android.content.Intent(this, RemoteActivity::class.java)) })
+
         root.addView(card("Keep it working") {
             addView(label("1. Let it see what is playing (Notification access). It never reads notifications.", 13f, soft))
             addView(button("Open notification access", filled = false) {
